@@ -10,6 +10,8 @@
 #include "settings.h"
 #include "buttons.h"
 #include "buzzer.h"
+#include "esp_system.h"
+#include "burst_serial.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "driver/uart.h"
@@ -77,6 +79,23 @@ static void trace(const char *fmt, ...) { (void)fmt; }
  * the panel then never drew and the keys were never polled. 64 rows still
  * covers the visible 62 px strip. */
 #define WF_ROWS_MAX   64
+/* 占用率：指数滑动平均，时间常数 15 s，约等于最近 30 秒的占比。
+ * 旧实现从进频段开始累计，几秒的干扰会被后面的空闲时间稀释到看不见。 */
+#define OCC_TAU_US        15000000
+/* 持续占用告警：某个信道/特殊频段连续 5 s 每次都高出底噪 12 dB；底部提示
+ * 行保留 30 s。用“每次采集都超”而不是平滑后的百分比，这样几秒的干扰也能
+ * 及时报出来，不会被 15 s 的平滑拖慢。 */
+#define OCC_ALERT_HOLD_US 5000000
+#define OCC_BANNER_US     30000000
+/* 信道占用率的测量半宽。2.4G 信道间隔只有 5 MHz、带宽 20 MHz，用 ±8 MHz
+ * 会让 ch6 的热点同时点亮 ch4–ch8；收窄到 ±3 MHz 只统计中心附近的主瓣。
+ * 5G 信道间隔 20 MHz、互不重叠，保持 ±8 MHz 才能覆盖整个信道。 */
+#define CH_HALF_MHZ_24 3
+#define CH_HALF_MHZ_5G 8
+/* 瀑布图推进间隔。64 行 × 200 ms ≈ 12.8 s 历史；原来每个采集步推一行，
+ * 屏上只留几秒，一不注意就刷过去了。内存不能再加（见上面的 120 行注释）。 */
+#define WF_PUSH_US        200000
+#define OCC_EVENTS        16
 #define MASK_BYTES    (320 * 140 / 4)
 #define TEXT_PIXELS   (320 * 12)
 
@@ -170,13 +189,19 @@ static uint8_t countdown_done;
  * preset is being picked, so the dimmest step does not look like a dead panel. */
 static int64_t bright_hint_until;
 static int bright_hint_pct = -1;
+static int64_t dfs_hint_until; /* 切换 DFS 推荐时右侧短暂提示 */
+/* B 键长按自己判时长：buttons.c 只给 ROT 生成 long_press。 */
+static bool band_prev, band_long_fired;
+static int64_t band_press_us;
 
 static uint8_t *mask;
 static uint8_t *wf;
 static uint16_t *wf_line;
 static uint16_t *text_buf;
-static uint16_t wf_palette[256];
+/* 512 字节的调色板也放堆上：BSS 已经顶到 C5 RF dump 保护区。 */
+static uint16_t *wf_palette;
 static unsigned wf_next;
+static int64_t wf_last_us; /* waterfall_push 的时间闸门 */
 
 /* lcd_draw_bitmap2() reads a 2-bit index, so only these four entries are
  * reachable. A fifth "peak wash" colour used to sit at index 4 and was silently
@@ -186,7 +211,9 @@ static const uint16_t spec_palette[4] = {COL_SPEC_BG, COL_GRID, COL_TRACE, COL_P
 static uint8_t ch_pk[36], ch_act[36], ch_det[36];
 static int8_t ch_pk_db[36], ch_act_db[36];
 static uint64_t ch_seen;    /* bit per channel with at least one capture */
-static uint16_t ch_hits[36], sweeps;
+/* 滚动占用率（0..1000）与“连续超阈值”计时，单位 ms，0 = 当前未超。 */
+static uint16_t ch_occ[36];
+static uint32_t ch_hot_ms[36];
 static uint8_t *win_peak; /* peak hold of the 20 MHz window on screen (heap) */
 static uint8_t last_tuned;         /* channel whose window is on screen */
 static uint8_t col_seen[40];        /* bitmap: band column covered by this sweep */
@@ -272,7 +299,248 @@ static const char *gap_tag(unsigned i) { return k_gaps5g[i].tag; }
 /* Same three numbers as the Wi-Fi channels, for the stretches that have no
  * channel number. Kept tiny: BSS is already fighting the C5 RF dump window. */
 static uint8_t gap_pk[GAP_COUNT], gap_act[GAP_COUNT], gap_det[GAP_COUNT];
-static uint16_t gap_hits[GAP_COUNT];
+static uint16_t gap_occ[GAP_COUNT];
+static uint32_t gap_hot_ms[GAP_COUNT];
+
+/* ---- 占用率与“持续占用”告警 ---------------------------------------------
+ * 时间常数 15 s 的滑动平均 ≈ 最近 30 秒的占用占比。连续 5 s ≥ 70% 就蜂鸣
+ * 一次，底部提示行保留 30 s；事件同时进入 RAM 环形缓冲，宿主发 OCC? 可导出。 */
+typedef struct {
+    uint32_t start_ms; /* 开机以来的毫秒数 */
+    uint16_t dur_s;
+    uint8_t band;  /* 0 = 2.4G, 1 = 5G */
+    uint8_t kind;  /* 0 = 信道, 1 = 特殊频段 */
+    uint8_t idx;
+    uint8_t occ;   /* 峰值占用率 % */
+    int8_t pk_db;  /* 信道为 dBm；特殊频段为相对底噪 dB */
+} occ_event_t;
+
+/* FPV 抗突发：每个信道保留最近 CLEAN_HIST 次扫描的瞬时结果（约 25–35 秒），
+ * 推荐按“最坏情况”（突发次数/强度）而不是长期平均。 */
+#define CLEAN_HIST 64
+
+/* 这部分状态放在堆上：C5 的 BSS 已经贴到 0x40820000（RF dump 保护区），
+ * 再往 .bss 加几百字节就会触发 sram_guard.ld 的链接断言。 */
+typedef struct {
+    occ_event_t events[OCC_EVENTS];
+    unsigned events_total;
+    uint16_t ch_occ[36];
+    uint32_t ch_hot_ms[36];
+    uint16_t gap_occ[GAP_COUNT];
+    uint32_t gap_hot_ms[GAP_COUNT];
+    int alert_kind, alert_idx, alert_slot;
+    uint32_t alert_start_ms;
+    int banner_kind, banner_idx;
+    unsigned banner_pct;
+    uint32_t banner_start_ms;
+    int64_t banner_until;
+    int64_t last_us;
+    int64_t start_us; /* 首次占用率采样的时刻，用于判断“推荐信道”是否已经预热 */
+    uint8_t hist_val[36][CLEAN_HIST]; /* 0 = 无突发，否则 = 强度 dB + 1 */
+    uint8_t hist_pos[36];
+    uint8_t hist_n[36];
+    int clean_last;         /* 当前推荐，用于迟滞 */
+    uint8_t clean_last_band;
+} occ_store_t;
+
+static occ_store_t *occ_store;
+static portMUX_TYPE occ_mux = portMUX_INITIALIZER_UNLOCKED;
+
+#define occ_events       (occ_store->events)
+#define occ_events_total (occ_store->events_total)
+#define occ_alert_kind   (occ_store->alert_kind)
+#define occ_alert_idx    (occ_store->alert_idx)
+#define occ_alert_slot   (occ_store->alert_slot)
+#define occ_alert_start_ms (occ_store->alert_start_ms)
+#define occ_banner_kind  (occ_store->banner_kind)
+#define occ_banner_idx   (occ_store->banner_idx)
+#define occ_banner_pct   (occ_store->banner_pct)
+#define occ_banner_start_ms (occ_store->banner_start_ms)
+#define occ_banner_until (occ_store->banner_until)
+#define occ_last_us      (occ_store->last_us)
+#define occ_start_us     (occ_store->start_us)
+#define ch_hist_val      (occ_store->hist_val)
+#define ch_hist_pos      (occ_store->hist_pos)
+#define ch_hist_n        (occ_store->hist_n)
+#define clean_last       (occ_store->clean_last)
+#define clean_last_band  (occ_store->clean_last_band)
+
+static void occ_step(uint16_t *occ, bool hit, int64_t dt_us) {
+    if (dt_us > 2 * OCC_TAU_US) dt_us = 2 * OCC_TAU_US;
+    int32_t target = hit ? 1000 : 0;
+    int32_t v = (int32_t)*occ + (int32_t)(((int64_t)(target - (int32_t)*occ) * dt_us) / OCC_TAU_US);
+    *occ = (uint16_t)(v < 0 ? 0 : v > 1000 ? 1000 : v);
+}
+
+static unsigned occ_percent(int kind, int idx) {
+    unsigned v = 0;
+    if (kind == 1) {
+        if (idx >= 0 && idx < (int)GAP_COUNT) v = gap_occ[idx];
+    } else if (idx >= 0 && idx < 36) {
+        v = ch_occ[idx];
+    }
+    return v / 10;
+}
+
+static const char *occ_name(int kind, int idx, char *buf, size_t n) {
+    if (kind == 1) snprintf(buf, n, "%s", (idx >= 0 && idx < (int)GAP_COUNT) ? k_gaps5g[idx].tag : "GAP");
+    else snprintf(buf, n, "ch%u", idx >= 0 ? band_number((unsigned)idx) : 0);
+    return buf;
+}
+
+/* 当前告警源（仍在持续）对应的柱子画成红色；提示行结束后柱子恢复青色。 */
+static bool occ_alert_is(int kind, int idx) {
+    return occ_alert_kind == kind && occ_alert_idx == idx;
+}
+
+static void occ_event_open(uint32_t now_ms, int kind, int idx, unsigned pct, int pk_db) {
+    occ_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.start_ms = now_ms;
+    e.band = (uint8_t)(cfg.band == UI_BAND_5G);
+    e.kind = (uint8_t)kind;
+    e.idx = (uint8_t)idx;
+    e.occ = (uint8_t)pct;
+    e.pk_db = (int8_t)pk_db;
+    portENTER_CRITICAL(&occ_mux);
+    unsigned slot = occ_events_total % OCC_EVENTS;
+    occ_events[slot] = e;
+    occ_alert_slot = (int)slot;
+    occ_events_total++;
+    portEXIT_CRITICAL(&occ_mux);
+}
+
+static void occ_event_touch(unsigned pct, int pk_db, uint16_t dur_s) {
+    if (occ_alert_slot < 0) return;
+    portENTER_CRITICAL(&occ_mux);
+    occ_event_t *e = &occ_events[occ_alert_slot];
+    if (pct > e->occ) e->occ = (uint8_t)pct;
+    if (pk_db > e->pk_db) e->pk_db = (int8_t)pk_db;
+    e->dur_s = dur_s;
+    portEXIT_CRITICAL(&occ_mux);
+}
+
+static void occ_alert_end(uint32_t now_ms) {
+    if (occ_alert_kind < 0) return;
+    unsigned dur = (now_ms - occ_alert_start_ms) / 1000u;
+    int pk = occ_alert_kind ? gap_pk[occ_alert_idx] : ch_pk_db[occ_alert_idx];
+    occ_event_touch(occ_percent(occ_alert_kind, occ_alert_idx), pk,
+                    (uint16_t)(dur > 65535 ? 65535 : dur));
+    occ_alert_kind = -1;
+    occ_alert_idx = -1;
+    occ_alert_slot = -1;
+}
+
+/* 每个扫描 pass 结束后调用一次。只处理当前频段里最强且已持续够久的源。 */
+static void occ_alert_poll(int64_t now_us) {
+    if (cfg.mode != UI_MODE_SWEEP || usb_active) return;
+    unsigned count = band_count();
+    uint32_t now_ms = (uint32_t)(now_us / 1000);
+    if (occ_alert_kind >= 0) {
+        bool still = occ_alert_kind ? gap_pk[occ_alert_idx] >= 12 : ch_act_db[occ_alert_idx] >= 12;
+        if (still) {
+            occ_banner_until = now_us + OCC_BANNER_US;
+            occ_banner_pct = occ_percent(occ_alert_kind, occ_alert_idx);
+            int pk = occ_alert_kind ? gap_pk[occ_alert_idx] : ch_pk_db[occ_alert_idx];
+            occ_event_touch(occ_banner_pct, pk, (uint16_t)((now_ms - occ_alert_start_ms) / 1000u));
+            return;
+        }
+        occ_alert_end(now_ms);
+    }
+    unsigned hold_ms = OCC_ALERT_HOLD_US / 1000;
+    int best = -1, best_kind = 0;
+    unsigned best_occ = 0;
+    for (unsigned c = 0; c < count && c < 36; c++) {
+        if (ch_act_db[c] < 12) {
+            ch_hot_ms[c] = 0;
+            continue;
+        }
+        if (!ch_hot_ms[c]) ch_hot_ms[c] = now_ms ? now_ms : 1;
+        if (now_ms - ch_hot_ms[c] >= hold_ms && ch_occ[c] > best_occ) {
+            best = (int)c;
+            best_kind = 0;
+            best_occ = ch_occ[c];
+        }
+    }
+    for (unsigned g = 0; g < gap_count(); g++) {
+        if (gap_pk[g] < 12) {
+            gap_hot_ms[g] = 0;
+            continue;
+        }
+        if (!gap_hot_ms[g]) gap_hot_ms[g] = now_ms ? now_ms : 1;
+        if (now_ms - gap_hot_ms[g] >= hold_ms && gap_occ[g] > best_occ) {
+            best = (int)g;
+            best_kind = 1;
+            best_occ = gap_occ[g];
+        }
+    }
+    if (best < 0) return;
+    occ_alert_kind = best_kind;
+    occ_alert_idx = best;
+    occ_alert_start_ms = now_ms;
+    occ_banner_kind = best_kind;
+    occ_banner_idx = best;
+    occ_banner_pct = occ_percent(best_kind, best);
+    occ_banner_start_ms = now_ms;
+    occ_banner_until = now_us + OCC_BANNER_US;
+    occ_event_open(now_ms, best_kind, best, occ_banner_pct,
+                   best_kind ? gap_pk[best] : ch_pk_db[best]);
+    buzzer_play(UI_BUZZ_TOP);
+}
+
+static void occ_reset(void) {
+    occ_alert_end((uint32_t)(esp_timer_get_time() / 1000));
+    memset(ch_occ, 0, sizeof(ch_occ));
+    memset(ch_hot_ms, 0, sizeof(ch_hot_ms));
+    memset(gap_occ, 0, sizeof(gap_occ));
+    memset(gap_hot_ms, 0, sizeof(gap_hot_ms));
+    occ_last_us = 0;
+    occ_start_us = 0;
+    clean_last = -1;
+    clean_last_band = 0xFF;
+    memset(ch_hist_val, 0, sizeof(ch_hist_val));
+    memset(ch_hist_pos, 0, sizeof(ch_hist_pos));
+    memset(ch_hist_n, 0, sizeof(ch_hist_n));
+    occ_alert_kind = occ_alert_idx = occ_alert_slot = -1;
+    occ_banner_kind = occ_banner_idx = -1;
+    occ_banner_until = 0;
+    occ_banner_start_ms = 0;
+}
+
+/* 宿主文本命令：OCC? 导出最近的占用告警事件（RAM 环形缓冲，重启后清空）。 */
+bool local_ui_command(const char *line) {
+    if (!occ_store || strcmp(line, "OCC?") != 0) return false;
+    occ_event_t snap[OCC_EVENTS];
+    unsigned total;
+    portENTER_CRITICAL(&occ_mux);
+    total = occ_events_total;
+    memcpy(snap, occ_events, sizeof(snap));
+    portEXIT_CRITICAL(&occ_mux);
+
+    unsigned n = total < OCC_EVENTS ? total : OCC_EVENTS;
+    char text[96];
+    int len = snprintf(text, sizeof(text), "OCC %u\n", n);
+    if (len > 0) burst_serial_send(text, (size_t)len);
+    for (unsigned k = 0; k < n; k++) {
+        const occ_event_t *e = &snap[(total - n + k) % OCC_EVENTS];
+        char name[8];
+        if (e->kind == 1) {
+            snprintf(name, sizeof(name), "%s", e->idx < GAP_COUNT ? k_gaps5g[e->idx].tag : "GAP");
+        } else {
+            const chan_t *tab = e->band ? k_ch5g : k_ch24;
+            unsigned cnt = e->band ? CH5G_COUNT : CH24_COUNT;
+            snprintf(name, sizeof(name), "ch%u", e->idx < cnt ? tab[e->idx].num : 0);
+        }
+        len = snprintf(text, sizeof(text), "EV %u %s %s %s %us %us %u%% %ddB\n", k,
+                       e->band ? "5G" : "24G", e->kind ? "GAP" : "CH", name,
+                       (unsigned)(e->start_ms / 1000), (unsigned)e->dur_s, (unsigned)e->occ,
+                       (int)e->pk_db);
+        if (len > 0) burst_serial_send(text, (size_t)len);
+    }
+    len = snprintf(text, sizeof(text), "OCCEND\n");
+    if (len > 0) burst_serial_send(text, (size_t)len);
+    return true;
+}
 
 /* The sweep steps its LO every 20 MHz from band start - 10 to band end + 10. */
 static unsigned sweep_steps(void) { return (band_hi() + 10 - (band_lo() - 10)) / 20 + 1; }
@@ -346,10 +614,10 @@ static void layout_build(void) {
     /* the channel strip only exists while sweeping; live gets the rows back */
     bool strip = cfg.mode == UI_MODE_SWEEP || usb_active;
     if (w >= h)
-        layout = strip ? (layout_t){30, 30, 94, 124, 84, 208, 32}
+        layout = strip ? (layout_t){30, 30, 94, 124, 76, 200, 40}
                        : (layout_t){30, 30, 108, 138, 102, 240, 0};
     else
-        layout = strip ? (layout_t){30, 30, 134, 164, 120, 284, 36}
+        layout = strip ? (layout_t){30, 30, 134, 164, 112, 276, 44}
                        : (layout_t){30, 30, 150, 180, 140, 320, 0};
 }
 
@@ -812,6 +1080,7 @@ static struct {
     uint8_t band;
     uint8_t det[36], act[36], pk[36];
     uint8_t gdet[GAP_COUNT], gact[GAP_COUNT], gpk[GAP_COUNT];
+    int alert_kind, alert_idx; /* 告警源变化时强制把所有柱子重画成红色/青色 */
 } strip_cache;
 
 static unsigned strip_selected(unsigned count) {
@@ -838,6 +1107,7 @@ static unsigned strip_x(unsigned mhz, unsigned w) {
 #define STRIP_LABEL_Y (layout.strip_y + 2)
 #define STRIP_ACT_Y   (layout.strip_y + 11)
 #define STRIP_DET_Y   (layout.strip_y + 20)
+#define STRIP_SUM_Y   (layout.strip_y + 30)
 #define STRIP_BAR_H   7
 
 /* 5 GHz channels never overlap (all 20 MHz apart), so a bar can sit on the
@@ -889,7 +1159,8 @@ static void strip_draw_bar(unsigned i, bool sel) {
     lcd_fill_rect(x0, STRIP_DET_Y, slot, STRIP_BAR_H, sel ? COL_TINT_C : COL_SLOT);
     if (det > 2) {
         unsigned bw = slot * det / 100;
-        lcd_fill_rect(x0, STRIP_DET_Y, bw ? bw : 1, STRIP_BAR_H, COL_USB);
+        lcd_fill_rect(x0, STRIP_DET_Y, bw ? bw : 1, STRIP_BAR_H,
+                      occ_alert_is(0, (int)i) ? COL_RED : COL_USB);
     }
 }
 
@@ -913,7 +1184,8 @@ static void strip_draw_gap_bars(void) {
         lcd_fill_rect(x0, STRIP_DET_Y, slot, STRIP_BAR_H, COL_SLOT);
         if (det > 2) {
             unsigned bw = slot * det / 100;
-            lcd_fill_rect(x0, STRIP_DET_Y, bw ? bw : 1, STRIP_BAR_H, COL_USB);
+            lcd_fill_rect(x0, STRIP_DET_Y, bw ? bw : 1, STRIP_BAR_H,
+                          occ_alert_is(1, (int)g) ? COL_RED : COL_USB);
         }
     }
 }
@@ -972,6 +1244,293 @@ static void strip_draw_cursor(unsigned idx, bool on) {
                   on ? COL_ACCENT : COL_STRIP);
 }
 
+/* 只缓存文本的哈希和颜色：BSS 已贴着 RF dump 保护区，48 字节也不能乱加。 */
+static uint32_t strip_sum_hash;
+static uint16_t strip_sum_color;
+static bool strip_sum_valid;
+
+/* 推荐信道（FPV 抗突发）：
+ * - 2.4G 只在 1/6/11 里选（20 MHz 互不重叠），5G 排除 DFS；
+ * - 按 VTX 实际带宽取整段最差值：40 MHz 数字图传跨两个信道，
+ *   20/25 MHz 模拟也落在同一范围内，偏保守；
+ * - 指标是最近 CLEAN_HIST 次扫描里的突发次数(duty)和最大强度(peak)，
+ *   不是长期平均，避免“平均很空、但周期性突发送卡顿”的信道被选中；
+ * - 迟滞：当前推荐仍是 SAFE 就不换，避免推荐值来回跳。 */
+#define VTX_HALF_MHZ_5G 20
+#define VTX_HALF_MHZ_24 10
+
+typedef struct {
+    unsigned hits, samples, duty; /* duty = 突发占比 % */
+    int peak;                     /* 滑窗内最大超出底噪 dB */
+    unsigned ema;                 /* 最差信道的长期占用率，仅作末位排序 */
+} clean_metric_t;
+
+/* ArtLynk Race Mode 频点表（图传端 mode 1–16）：推荐 5G 信道时
+ * 取频率最接近的 mode 号一起显示，方便直接在图传上设同一个频点。 */
+static const struct {
+    uint8_t mode;
+    uint16_t mhz;
+} k_race_mode[] = {
+    {1, 5658},  {2, 5695},  {3, 5732},  {4, 5769},  {5, 5806},  {6, 5843},
+    {7, 5880},  {8, 5917},  {9, 5620},  {10, 5580}, {11, 5540}, {12, 5500},
+    {13, 5460}, {14, 5420}, {15, 5380}, {16, 5340},
+};
+
+static unsigned race_mode_for(unsigned mhz, unsigned *dist) {
+    unsigned best = 1, best_d = 0xFFFF;
+    for (unsigned i = 0; i < sizeof(k_race_mode) / sizeof(k_race_mode[0]); i++) {
+        unsigned m = k_race_mode[i].mhz;
+        unsigned d = m > mhz ? m - mhz : mhz - m;
+        if (d < best_d) {
+            best = k_race_mode[i].mode;
+            best_d = d;
+        }
+    }
+    if (dist) *dist = best_d;
+    return best;
+}
+
+/* 标准 5.8G 模拟图传 40 信道（A/B/E/F/R 各 8 个频点）。 */
+static const struct {
+    char band;
+    uint8_t ch;
+    uint16_t mhz;
+} k_analog_ch[] = {
+    {'A', 1, 5865}, {'A', 2, 5845}, {'A', 3, 5825}, {'A', 4, 5805},
+    {'A', 5, 5785}, {'A', 6, 5765}, {'A', 7, 5745}, {'A', 8, 5725},
+    {'B', 1, 5733}, {'B', 2, 5752}, {'B', 3, 5771}, {'B', 4, 5790},
+    {'B', 5, 5809}, {'B', 6, 5828}, {'B', 7, 5847}, {'B', 8, 5866},
+    {'E', 1, 5705}, {'E', 2, 5685}, {'E', 3, 5665}, {'E', 4, 5645},
+    {'E', 5, 5885}, {'E', 6, 5905}, {'E', 7, 5925}, {'E', 8, 5945},
+    {'F', 1, 5740}, {'F', 2, 5760}, {'F', 3, 5780}, {'F', 4, 5800},
+    {'F', 5, 5820}, {'F', 6, 5840}, {'F', 7, 5860}, {'F', 8, 5880},
+    {'R', 1, 5658}, {'R', 2, 5695}, {'R', 3, 5732}, {'R', 4, 5769},
+    {'R', 5, 5806}, {'R', 6, 5843}, {'R', 7, 5880}, {'R', 8, 5917},
+};
+
+/* L 频段（Lowband，5.3–5.6G）8 个频点，补上 40 信道表覆盖不到的低段。 */
+static const struct {
+    char band;
+    uint8_t ch;
+    uint16_t mhz;
+} k_low_band[] = {
+    {'L', 1, 5340}, {'L', 2, 5380}, {'L', 3, 5420}, {'L', 4, 5460},
+    {'L', 5, 5500}, {'L', 6, 5540}, {'L', 7, 5580}, {'L', 8, 5620},
+};
+
+/* 频率最接近的模拟信道。A/B/E/F/R 容差 10 MHz，L 频段间隔 40 MHz，容差 20 MHz；
+ * 偏差超过 10 MHz 时通过 approx 返回 true，显示时加 ~。 */
+static bool analog_label(unsigned mhz, char *buf, size_t n, bool *approx) {
+    unsigned best_d = 0xFFFF;
+    char band = 0;
+    unsigned ch = 0;
+    for (unsigned i = 0; i < sizeof(k_analog_ch) / sizeof(k_analog_ch[0]); i++) {
+        unsigned m = k_analog_ch[i].mhz;
+        unsigned d = m > mhz ? m - mhz : mhz - m;
+        if (d <= 10 && d < best_d) {
+            best_d = d;
+            band = k_analog_ch[i].band;
+            ch = k_analog_ch[i].ch;
+        }
+    }
+    for (unsigned i = 0; i < sizeof(k_low_band) / sizeof(k_low_band[0]); i++) {
+        unsigned m = k_low_band[i].mhz;
+        unsigned d = m > mhz ? m - mhz : mhz - m;
+        if (d <= 20 && d < best_d) {
+            best_d = d;
+            band = k_low_band[i].band;
+            ch = k_low_band[i].ch;
+        }
+    }
+    if (!band) return false;
+    buf[0] = band;
+    buf[1] = (char)('0' + ch);
+    buf[2] = '\0';
+    (void)n;
+    if (approx) *approx = best_d > 10;
+    return true;
+}
+
+static bool clean_candidate(unsigned c) {
+    unsigned num = band_number(c);
+    if (cfg.band != UI_BAND_5G) return num == 1 || num == 6 || num == 11;
+    /* 默认避开 DFS；长按 BAND 打开后，低段安静信道也可以被推荐。 */
+    if (!cfg.dfs) return !((num >= 52 && num <= 64) || (num >= 96 && num <= 144));
+    return true;
+}
+
+static clean_metric_t clean_metric(unsigned c, unsigned count) {
+    unsigned half = cfg.band == UI_BAND_5G ? VTX_HALF_MHZ_5G : VTX_HALF_MHZ_24;
+    clean_metric_t m = {0, 0, 0, 0, 0};
+    unsigned b = band_mhz(c);
+    for (unsigned j = 0; j < count && j < 36; j++) {
+        unsigned a = band_mhz(j);
+        unsigned d = a > b ? a - b : b - a;
+        if (d > half) continue;
+        unsigned n = ch_hist_n[j];
+        m.samples += n;
+        for (unsigned k = 0; k < n; k++) {
+            unsigned v = ch_hist_val[j][k];
+            if (!v) continue;
+            m.hits++;
+            if (v - 1 > m.peak) m.peak = v - 1;
+        }
+        if (ch_det[j] > m.ema) m.ema = ch_det[j];
+    }
+    m.duty = m.samples ? m.hits * 100 / m.samples : 0;
+    return m;
+}
+
+/* 0 = SAFE，1 = OK，2 = RISKY / 无样本。 */
+static int clean_grade(const clean_metric_t *m) {
+    if (m->samples == 0) return 2;
+    if (m->hits == 0) return 0;
+    if (m->duty <= 5 && m->peak < 20) return 1;
+    return 2;
+}
+
+static unsigned clean_index(unsigned count, unsigned *duty_out, int *grade_out) {
+    if (duty_out) *duty_out = 0;
+    if (grade_out) *grade_out = 2;
+    if (clean_last_band == cfg.band && clean_last >= 0 && clean_last < (int)count &&
+        clean_candidate((unsigned)clean_last)) {
+        clean_metric_t held = clean_metric((unsigned)clean_last, count);
+        int g = clean_grade(&held);
+        if (g == 0) { /* 仍是最优，保持不动 */
+            if (duty_out) *duty_out = held.duty;
+            if (grade_out) *grade_out = 0;
+            return (unsigned)clean_last;
+        }
+    }
+    unsigned best = count;
+    clean_metric_t best_m = {0, 0, 0, 0, 0};
+    int best_grade = 3;
+    for (unsigned c = 0; c < count && c < 36; c++) {
+        if (!clean_candidate(c)) continue;
+        clean_metric_t m = clean_metric(c, count);
+        int g = clean_grade(&m);
+        bool better = g < best_grade ||
+                      (g == best_grade &&
+                       (m.duty < best_m.duty ||
+                        (m.duty == best_m.duty &&
+                         (m.peak < best_m.peak ||
+                          (m.peak == best_m.peak && m.ema < best_m.ema)))));
+        if (better) {
+            best = c;
+            best_m = m;
+            best_grade = g;
+        }
+    }
+    if (best < count) {
+        clean_last = (int)best;
+        clean_last_band = cfg.band;
+    }
+    if (duty_out) *duty_out = best_m.duty;
+    if (grade_out) *grade_out = best_grade;
+    return best;
+}
+
+/* 底部第 4 行：整段占用率 + 最忙信道；告警时改成 ALERT，并保留 30 s。 */
+static void strip_draw_summary(unsigned w) {
+    if (usb_active) return;
+    int64_t now = esp_timer_get_time();
+    char line[48] = "";
+    char clean[28] = "";
+    uint16_t color = COL_DIM;
+
+    /* 推荐信道固定在右侧，不受 ALERT 横幅影响。 */
+    unsigned count = band_count();
+    bool warm = occ_start_us && now - occ_start_us >= 5000000;
+    uint16_t clean_color = warm ? COL_GREEN : COL_ACCENT;
+    if (now < dfs_hint_until) {
+        if (cfg.band != UI_BAND_5G)
+            snprintf(clean, sizeof(clean), "DFS 5G ONLY");
+        else
+            snprintf(clean, sizeof(clean), "DFS %s", cfg.dfs ? "ON" : "OFF");
+        clean_color = COL_ACCENT;
+    } else if (warm) {
+        unsigned duty = 0;
+        int grade = 2;
+        unsigned ci = clean_index(count, &duty, &grade);
+        if (ci < count) {
+            static const char *const labels[3] = {"SAFE", "OK", "RISKY"};
+            const char *label = labels[grade < 0 ? 0 : grade > 2 ? 2 : grade];
+            char extra[12] = "";
+            if (cfg.band == UI_BAND_5G) {
+                /* 同时给出图传的 Race Mode 号和模拟 40 信道号（都在容差内才显示）。 */
+                unsigned dist = 0;
+                unsigned mode = race_mode_for(band_mhz(ci), &dist);
+                char analog[4] = "";
+                bool analog_approx = false;
+                bool has_analog = analog_label(band_mhz(ci), analog, sizeof(analog), &analog_approx);
+                /* 偏差 10–20 MHz 仍显示，但加 ~ 表示只是最接近的频点。
+                 * P = 图传的模式号（ArtLynk Race Mode 1–16）。 */
+                const char *approx = dist > 10 ? "~" : "";
+                const char *a_mark = analog_approx ? "~" : "";
+                if (dist <= 20 && has_analog)
+                    snprintf(extra, sizeof(extra), " P%u%s/%s%s", mode, approx, analog, a_mark);
+                else if (dist <= 20)
+                    snprintf(extra, sizeof(extra), " P%u%s", mode, approx);
+                else if (has_analog)
+                    snprintf(extra, sizeof(extra), " %s%s", analog, a_mark);
+            }
+            if (grade == 0)
+                snprintf(clean, sizeof(clean), "%s ch%u%s", label, band_number(ci), extra);
+            else
+                snprintf(clean, sizeof(clean), "%s ch%u%s %u%%", label, band_number(ci), extra, duty);
+        }
+    }
+
+    if (occ_banner_kind >= 0 && now < occ_banner_until) {
+        char name[8];
+        unsigned age = occ_banner_start_ms ? (unsigned)((now / 1000 - occ_banner_start_ms) / 1000) : 0;
+        snprintf(line, sizeof(line), "ALERT %s %u%% %us",
+                 occ_name(occ_banner_kind, occ_banner_idx, name, sizeof(name)),
+                 occ_banner_pct, age);
+        color = occ_alert_kind >= 0 ? COL_RED : COL_PEAK;
+    } else {
+        unsigned sum = 0, max = 0;
+        int max_kind = 0, max_idx = 0;
+        for (unsigned i = 0; i < count && i < 36; i++) {
+            sum += ch_det[i];
+            if (ch_det[i] > max) {
+                max = ch_det[i];
+                max_kind = 0;
+                max_idx = (int)i;
+            }
+        }
+        for (unsigned g = 0; g < gap_count(); g++) {
+            if (gap_det[g] > max) {
+                max = gap_det[g];
+                max_kind = 1;
+                max_idx = (int)g;
+            }
+        }
+        char name[8];
+        snprintf(line, sizeof(line), "BAND %u%%  MAX %s %u%%", count ? sum / count : 0,
+                 occ_name(max_kind, max_idx, name, sizeof(name)), max);
+    }
+
+    /* 右侧对齐；空间不够时裁左侧，保证推荐始终完整可见。 */
+    unsigned rw = clean[0] ? text_w(clean) : 0;
+    unsigned sx = (w > rw + 8) ? w - rw - 4 : 0;
+    if (rw && sx && text_w(line) + 6 > sx) {
+        unsigned keep = sx > 10 ? (sx - 10) / (FONT5X7_W + 1) : 0;
+        if (keep < strlen(line)) line[keep] = 0;
+    }
+
+    uint32_t hash = 2166136261u;
+    for (const char *p = line; *p; p++) hash = (hash ^ (uint8_t)*p) * 16777619u;
+    for (const char *p = clean; *p; p++) hash = (hash ^ (uint8_t)*p) * 16777619u;
+    if (strip_sum_valid && strip_sum_color == color && strip_sum_hash == hash) return;
+    strip_sum_valid = true;
+    strip_sum_color = color;
+    strip_sum_hash = hash;
+    lcd_fill_rect(0, STRIP_SUM_Y, w, FONT5X7_H, COL_STRIP);
+    ui_text(4, STRIP_SUM_Y, line, color, COL_STRIP, false);
+    if (rw) ui_text(sx, STRIP_SUM_Y, clean, clean_color, COL_STRIP, false);
+}
+
 static void render_strip(unsigned w) {
     unsigned count = band_count();
     if (!layout.strip_h || !count) {
@@ -982,6 +1541,7 @@ static void render_strip(unsigned w) {
     bool full = !strip_cache.valid || strip_cache.w != w || strip_cache.count != count ||
                 strip_cache.usb != usb_active || strip_cache.band != cfg.band;
     if (full) {
+        strip_sum_valid = false;
         lcd_fill_rect(0, layout.strip_y, w, layout.strip_h, COL_STRIP);
         lcd_fill_rect(0, layout.strip_y, w, 1, COL_BG);
         strip_draw_gap_bars();
@@ -994,23 +1554,30 @@ static void render_strip(unsigned w) {
                     COL_STRIP, false);
         }
     } else {
-        if (strip_cache.selected != selected) {
-            strip_draw_cursor(strip_cache.selected, false);
-            strip_draw_bar(strip_cache.selected, false);
-            strip_draw_cursor(selected, true);
-        }
-        strip_draw_bar(selected, true);
-        for (unsigned i = 0; i < count; i++) {
-            if (strip_cache.det[i] != ch_det[i] || strip_cache.act[i] != ch_act[i] ||
-                strip_cache.pk[i] != ch_pk[i])
-                strip_draw_bar(i, i == selected);
-        }
-        for (unsigned g = 0; g < gap_count(); g++)
-            if (strip_cache.gdet[g] != gap_det[g] || strip_cache.gact[g] != gap_act[g] ||
-                strip_cache.gpk[g] != gap_pk[g]) {
-                strip_draw_gap_bars();
-                break;
+        bool alert_changed =
+            strip_cache.alert_kind != occ_alert_kind || strip_cache.alert_idx != occ_alert_idx;
+        if (alert_changed) {
+            strip_draw_gap_bars();
+            for (unsigned i = 0; i < count; i++) strip_draw_bar(i, i == selected);
+        } else {
+            if (strip_cache.selected != selected) {
+                strip_draw_cursor(strip_cache.selected, false);
+                strip_draw_bar(strip_cache.selected, false);
+                strip_draw_cursor(selected, true);
             }
+            strip_draw_bar(selected, true);
+            for (unsigned i = 0; i < count; i++) {
+                if (strip_cache.det[i] != ch_det[i] || strip_cache.act[i] != ch_act[i] ||
+                    strip_cache.pk[i] != ch_pk[i])
+                    strip_draw_bar(i, i == selected);
+            }
+            for (unsigned g = 0; g < gap_count(); g++)
+                if (strip_cache.gdet[g] != gap_det[g] || strip_cache.gact[g] != gap_act[g] ||
+                    strip_cache.gpk[g] != gap_pk[g]) {
+                    strip_draw_gap_bars();
+                    break;
+                }
+        }
     }
     strip_cache.valid = true;
     strip_cache.w = w;
@@ -1018,6 +1585,8 @@ static void render_strip(unsigned w) {
     strip_cache.selected = selected;
     strip_cache.usb = usb_active;
     strip_cache.band = cfg.band;
+    strip_cache.alert_kind = occ_alert_kind;
+    strip_cache.alert_idx = occ_alert_idx;
     for (unsigned i = 0; i < count && i < 36; i++) {
         strip_cache.det[i] = ch_det[i];
         strip_cache.act[i] = ch_act[i];
@@ -1028,6 +1597,7 @@ static void render_strip(unsigned w) {
         strip_cache.gact[g] = gap_act[g];
         strip_cache.gpk[g] = gap_pk[g];
     }
+    strip_draw_summary(w);
 }
 
 static void render_overlays(unsigned w) {
@@ -1070,7 +1640,7 @@ static void render(void) {
 
 /* Publish the channel bars when a pass ends, using the phone app's rules: the
  * floor is the 20th percentile of the plotted band, each channel takes the peak
- * hold within +/-8 MHz of its centre and counts as detected 12 dB above the floor. */
+ * hold within the band's half-width of its centre and counts as detected 12 dB above the floor. */
 static void publish_bars(void) {
     unsigned w = lcd_width(), count = band_count();
     if (!count) return;
@@ -1096,11 +1666,17 @@ static void publish_bars(void) {
     }
     int floor_db = hist[n / 5];
     floor_db_seen = floor_db; /* diagnostics only: the dB axis no longer follows it */
-    sweeps++;
+    /* 一个滑动平均时间步：每个信道按“这次是否 12 dB 以上”更新占用率。 */
+    bool sweep = cfg.mode == UI_MODE_SWEEP || usb_active;
+    int64_t now_us = esp_timer_get_time();
+    int64_t dt_us = occ_last_us ? now_us - occ_last_us : 0;
+    if (dt_us < 0) dt_us = 0;
+    occ_last_us = now_us;
+    unsigned half = cfg.band == UI_BAND_5G ? CH_HALF_MHZ_5G : CH_HALF_MHZ_24;
     for (unsigned c = 0; c < count && c < 36; c++) {
         unsigned centre = band_mhz(c);
         unsigned pk = 0;
-        for (unsigned f = (centre >= 8 ? centre - 8 : 0); f <= centre + 8; f++) {
+        for (unsigned f = (centre >= half ? centre - half : 0); f <= centre + half; f++) {
             int col = column_of(f, w);
             if (col < 0) continue;
             if (band_peak[col] > pk) pk = band_peak[col];
@@ -1108,13 +1684,21 @@ static void publish_bars(void) {
         int pk_db_c = (int)pk / 2 - 84;
         int act = pk_db_c - floor_db;
         if (act < 0) act = 0;
-        if (act >= 12) ch_hits[c]++;
         ch_pk[c] = (uint8_t)(act > 100 ? 100 : act);
         ch_act[c] = (uint8_t)(act > 60 ? 100 : act * 100 / 60);
-        ch_det[c] = (uint8_t)(sweeps ? 100u * ch_hits[c] / sweeps : 0);
+        if (sweep) {
+            occ_step(&ch_occ[c], act >= 12, dt_us);
+            ch_det[c] = (uint8_t)(ch_occ[c] / 10);
+        }
         ch_pk_db[c] = (int8_t)pk_db_c;
         ch_act_db[c] = (int8_t)act;
         ch_seen |= (uint64_t)1 << c;
+        if (sweep) {
+            unsigned hp = ch_hist_pos[c];
+            ch_hist_val[c][hp] = act >= 12 ? (uint8_t)((act > 59 ? 60 : act) + 1) : 0;
+            ch_hist_pos[c] = (uint8_t)((hp + 1) % CLEAN_HIST);
+            if (ch_hist_n[c] < CLEAN_HIST) ch_hist_n[c]++;
+        }
     }
     /* The stretches without a channel number use the same yardstick: peak inside
      * the range, measured against the same floor, 12 dB up counts as detected. */
@@ -1126,14 +1710,24 @@ static void publish_bars(void) {
         int pk_db_c = (int)pk / 2 - 84;
         int act = pk_db_c - floor_db;
         if (act < 0) act = 0;
-        if (act >= 12) gap_hits[g]++;
         gap_pk[g] = (uint8_t)(act > 100 ? 100 : act);
         gap_act[g] = (uint8_t)(act > 60 ? 100 : act * 100 / 60);
-        gap_det[g] = (uint8_t)(sweeps ? 100u * gap_hits[g] / sweeps : 0);
+        if (sweep) {
+            occ_step(&gap_occ[g], act >= 12, dt_us);
+            gap_det[g] = (uint8_t)(gap_occ[g] / 10);
+        }
+    }
+    if (sweep) {
+        if (occ_start_us == 0) occ_start_us = now_us;
+        occ_alert_poll(now_us);
     }
 }
 
 static void waterfall_push(void) {
+    /* 按时间推进，而不是每个采集步一行：64 行 × 200 ms ≈ 12.8 s 历史。 */
+    int64_t now = esp_timer_get_time();
+    if (wf_last_us && now - wf_last_us < WF_PUSH_US) return;
+    wf_last_us = now;
     unsigned w = lcd_width();
     uint8_t *row = wf + wf_next * WF_STRIDE;
     if (w > WF_STRIDE) w = WF_STRIDE;
@@ -1331,6 +1925,23 @@ static void adjust_brightness(int direction) {
     buzzer_play(UI_BUZZ_CHANNEL);
 }
 
+/* 长按 BAND：推荐信道是否允许 DFS（默认关，持久化到 NVS）。 */
+static void toggle_dfs(void) {
+    /* 2.4G 的候选固定 1/6/11，DFS 开关只对 5G 有意义：不切换，只提示。 */
+    if (cfg.band != UI_BAND_5G) {
+        dfs_hint_until = esp_timer_get_time() + 1500000;
+        buzzer_play(UI_BUZZ_BAND);
+        return;
+    }
+    cfg.dfs = cfg.dfs ? 0 : 1;
+    ui_settings_save(&cfg);
+    clean_last = -1; /* 候选集变了，立刻重新评估 */
+    clean_last_band = 0xFF;
+    dfs_hint_until = esp_timer_get_time() + 1500000;
+    buzzer_play(UI_BUZZ_BAND);
+    trace("DFS %d\n", cfg.dfs);
+}
+
 static void toggle_band(void) {
     cfg.band = cfg.band == UI_BAND_5G ? UI_BAND_24G : UI_BAND_5G;
     channel = (uint8_t)middle_index();
@@ -1345,13 +1956,12 @@ static void toggle_band(void) {
     memset(ch_pk_db, 0, sizeof(ch_pk_db));
     memset(ch_act_db, 0, sizeof(ch_act_db));
     memset(col_seen, 0, sizeof(col_seen));
-    memset(ch_hits, 0, sizeof(ch_hits));
     memset(gap_pk, 0, sizeof(gap_pk));
     memset(gap_act, 0, sizeof(gap_act));
     memset(gap_det, 0, sizeof(gap_det));
-    memset(gap_hits, 0, sizeof(gap_hits));
+    occ_reset();
     if (win_peak) memset(win_peak, 0, FFT_BINS);
-    sweeps = 0;
+    wf_last_us = 0;
     /* Keep each mode's own limits: switching band must not undo a manual range
      * set with a chord, nor leave the axis on the other mode's values. */
     apply_stored_scale();
@@ -1374,6 +1984,8 @@ static void toggle_mode(void) {
     memset(band_peak, 0, sizeof(band_peak));
     memset(wf, 0, WF_STRIDE * WF_ROWS_MAX);
     wf_next = 0;
+    wf_last_us = 0;
+    occ_reset();
     have_data = false;
     ui_settings_save(&cfg);
     buzzer_play(UI_BUZZ_MODE);
@@ -1385,6 +1997,7 @@ static void toggle_rotation(void) {
     lcd_set_rotation(cfg.landscape != 0);
     layout_build();
     wf_next = 0;
+    wf_last_us = 0;
     memset(band_codes, 0, sizeof(band_codes));
     memset(band_peak, 0, sizeof(band_peak));
     memset(wf, 0, WF_STRIDE * WF_ROWS_MAX);
@@ -1408,6 +2021,7 @@ static void reset_defaults(void) {
     lcd_set_rotation(cfg.landscape != 0);
     layout_build();
     wf_next = 0;
+    wf_last_us = 0;
     memset(band_codes, 0, sizeof(band_codes));
     memset(band_peak, 0, sizeof(band_peak));
     memset(ch_pk, 0, sizeof(ch_pk));
@@ -1416,7 +2030,7 @@ static void reset_defaults(void) {
     memset(gap_pk, 0, sizeof(gap_pk));
     memset(gap_act, 0, sizeof(gap_act));
     memset(gap_det, 0, sizeof(gap_det));
-    memset(gap_hits, 0, sizeof(gap_hits));
+    occ_reset();
     memset(wf, 0, WF_STRIDE * WF_ROWS_MAX);
     have_data = false;
     ui_settings_clear();
@@ -1509,10 +2123,31 @@ static void ui_task(void *arg) {
         bool active = sdr_ui_host_active();
         if (active != usb_active) {
             usb_active = active;
-            if (active) full_clear = false;
+            if (active)
+                full_clear = false;
+            else
+                full_clear = true; /* 主机空闲退出后完整重画本地界面 */
         }
         pump_buttons();
         countdown_poll(now);
+        /* 长按 B（600 ms）切 DFS 推荐。按住 M 时不触发，避免和 B+M 返回菜单冲突；
+         * 松开时清掉短按事件，否则会顺带切到另一个频段。 */
+        bool band_down = buttons_down(UI_BTN_BAND);
+        if (band_down && !band_prev) {
+            band_press_us = now;
+            band_long_fired = false;
+        }
+        if (band_down && !band_long_fired && !buttons_down(UI_BTN_MODE) &&
+            now - band_press_us >= 600000) {
+            band_long_fired = true;
+            ev_acc.short_press &= (uint16_t)~(1u << UI_BTN_BAND);
+            toggle_dfs();
+        }
+        if (!band_down && band_prev && band_long_fired) {
+            ev_acc.short_press &= (uint16_t)~(1u << UI_BTN_BAND);
+            ev_acc.repeat &= (uint16_t)~(1u << UI_BTN_BAND);
+        }
+        band_prev = band_down;
         if (ev_acc.short_press || ev_acc.repeat || ev_acc.long_press || ev_acc.chord_mute) {
             handle_events(&ev_acc);
             memset(&ev_acc, 0, sizeof(ev_acc));
@@ -1587,11 +2222,16 @@ void local_ui_start(void) {
     wf = heap_caps_malloc(WF_STRIDE * WF_ROWS_MAX, MALLOC_CAP_8BIT);
     wf_line = heap_caps_malloc(320 * sizeof(uint16_t), MALLOC_CAP_8BIT);
     text_buf = heap_caps_malloc(TEXT_PIXELS * sizeof(uint16_t), MALLOC_CAP_8BIT);
-    if (!mask || !wf || !wf_line || !text_buf) {
-        trace("UI alloc FAILED mask=%d wf=%d line=%d text=%d\n", mask != NULL, wf != NULL,
-              wf_line != NULL, text_buf != NULL);
+    wf_palette = heap_caps_malloc(256 * sizeof(uint16_t), MALLOC_CAP_8BIT);
+    occ_store = heap_caps_calloc(1, sizeof(*occ_store), MALLOC_CAP_8BIT);
+    if (!mask || !wf || !wf_line || !text_buf || !wf_palette || !occ_store) {
+        trace("UI alloc FAILED mask=%d wf=%d line=%d text=%d pal=%d occ=%d\n", mask != NULL,
+              wf != NULL, wf_line != NULL, text_buf != NULL, wf_palette != NULL, occ_store != NULL);
         return;
     }
+    /* calloc 把“无告警”的 -1 初始化成了 0，必须显式改回来。 */
+    occ_store->alert_kind = occ_store->alert_idx = occ_store->alert_slot = -1;
+    occ_store->banner_kind = occ_store->banner_idx = -1;
     memset(wf, 0, WF_STRIDE * WF_ROWS_MAX);
     palette_init();
 

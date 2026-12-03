@@ -43,7 +43,13 @@
  * clean. */
 #define BL_CHANNEL   0
 #define BL_TIMER     0
-#define BL_DUTY_BITS 13
+/* XTAL is 40 MHz and stable from boot; PLL_F80M is derived from SPLL, which is
+ * only enabled by the Wi-Fi/RF init. The launcher and RID configure the
+ * backlight BEFORE Wi-Fi comes up, so selecting PLL_F80M there leaves the timer
+ * with no clock (counter stuck at 0) and dimming silently falls back to a
+ * GPIO that is always on. 40 MHz / 1.953125 / 4096 = 5 kHz, same PWM frequency
+ * as the old 80 MHz / 1.953125 / 8192 setup, hence 12 duty bits instead of 13. */
+#define BL_DUTY_BITS 12
 #define BL_DIV_Q8    500 /* 1.953125 * 256 */
 #define BL_DUTY_FULL (1u << BL_DUTY_BITS)
 
@@ -58,13 +64,12 @@ static void backlight_pwm_init(void) {
      * the backlight never lights, and it looks like "stuck at 0 %" no matter
      * which preset is selected. */
     PCR.ledc_conf.ledc_clk_en = 1;
-    /* ledc_sclk_sel is a TWO-bit field on C5 and the only legal sources are
-     * 0 = XTAL, 1 = RC_FAST, 2 = PLL_F80M. There is no APB entry here (PCR
-     * documents just those three, and the C5 LL aborts on LEDC_SLOW_CLK_APB),
-     * so writing the old-chip value 3 leaves the mux pointing at nothing: the
-     * timer never counts and the channel output parks at its idle level. 2 is
-     * the 80 MHz PLL, which is what the divider below is calculated for. */
-    PCR.ledc_sclk_conf.ledc_sclk_sel = 2; /* PLL_F80M, 80 MHz */
+    /* ledc_sclk_sel is a TWO-bit field on C5: 0 = XTAL (40 MHz), 1 = RC_FAST,
+     * 2 = PLL_F80M. PLL_F80M comes from SPLL, which Wi-Fi/RF init turns on
+     * later; at this point (launcher / RID boot) it has no clock, so the timer
+     * counter never advances. XTAL is the main crystal, already running at
+     * boot, so the timer is guaranteed to count. Keep 0 here. */
+    PCR.ledc_sclk_conf.ledc_sclk_sel = 0; /* XTAL, 40 MHz - always available */
     PCR.ledc_sclk_conf.ledc_sclk_en = 1;
     PCR.ledc_conf.ledc_rst_en = 1;
     PCR.ledc_conf.ledc_rst_en = 0;

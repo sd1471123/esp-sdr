@@ -15,6 +15,7 @@ void ui_settings_defaults(ui_settings_t *s) {
     s->landscape = 1;
     s->buzz = 1;
     s->mute = 0;
+    s->dfs = 0;
     s->bright = 100;
     for (unsigned b = 0; b < 2; b++) {
         s->top_db[b] = -26;
@@ -30,6 +31,7 @@ static void sanitize(ui_settings_t *s) {
     if (s->landscape > 1) s->landscape = 1;
     if (s->buzz > 1) s->buzz = 1;
     if (s->mute > 1) s->mute = 1;
+    if (s->dfs > 1) s->dfs = 1;
     /* Only the two presets the chord can reach are valid; anything else in NVS
      * (an old image, a bad write) snaps to the nearer one. A stored 0 from the
      * first PWM build lands on 10 % on purpose: booting into a black screen looks
@@ -56,6 +58,7 @@ void ui_settings_load(ui_settings_t *s) {
     if (nvs_get_u8(handle, "land", &v) == ESP_OK) s->landscape = v;
     if (nvs_get_u8(handle, "buzz", &v) == ESP_OK) s->buzz = v;
     if (nvs_get_u8(handle, "mute", &v) == ESP_OK) s->mute = v;
+    if (nvs_get_u8(handle, "dfs", &v) == ESP_OK) s->dfs = v;
     if (nvs_get_u8(handle, "bright", &v) == ESP_OK) s->bright = v;
     int8_t d;
     /* Legacy keys held one pair per mode with no band dimension. They become
@@ -85,6 +88,7 @@ void ui_settings_save(const ui_settings_t *s) {
     nvs_set_u8(handle, "land", s->landscape);
     nvs_set_u8(handle, "buzz", s->buzz);
     nvs_set_u8(handle, "mute", s->mute);
+    nvs_set_u8(handle, "dfs", s->dfs);
     nvs_set_u8(handle, "bright", s->bright);
     nvs_set_i8(handle, "top", s->top_db[UI_BAND_5G]);
     nvs_set_i8(handle, "bot", s->bottom_db[UI_BAND_5G]);
