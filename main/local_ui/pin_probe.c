@@ -11,6 +11,7 @@
  * a trailing long 700 ms note means 0. Nothing here touches the LCD, so this
  * build works even when the panel stays black. */
 #include "pin_probe.h"
+#include "sdkconfig.h"
 
 #if CONFIG_ESP_SDR_PIN_PROBE
 

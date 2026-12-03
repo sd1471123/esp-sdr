@@ -32,13 +32,13 @@
 
 | 文件 | 偏移 | 大小 | 说明 |
 |---|---|---|---|
-| `esp32c5-lcd-full.bin` | `0x0` | 943456 | **正式版**合并镜像（8 MHz），一次烧完 |
-| `esp32c5-lcd-app.bin` | `0x10000` | 877920 | 正式版应用（占 1 MB 分区 84%） |
-| `esp32c5-lcd-full-4mhz.bin` | `0x0` | 943472 | 4 MHz 回退合并镜像 |
-| `esp32c5-lcd-app-4mhz.bin` | `0x10000` | 877936 | 4 MHz 回退应用 |
-| `esp32c5-lcd-full-diag.bin` | `0x0` | 945456 | 诊断版合并镜像（115200 + UI 日志） |
-| `esp32c5-lcd-app-diag.bin` | `0x10000` | 879920 | 诊断版应用 |
-| `esp32c5-lcd-pinprobe.bin` | `0x10000` | 136736 | 引脚探针，只烧应用，见下 |
+| `esp32c5-lcd-full.bin` | `0x0` | 950320 | **正式版**合并镜像（8 MHz），一次烧完 |
+| `esp32c5-lcd-app.bin` | `0x10000` | 884784 | 正式版应用（占 1 MB 分区 84%） |
+| `esp32c5-lcd-full-4mhz.bin` | `0x0` | 950320 | 4 MHz 回退合并镜像 |
+| `esp32c5-lcd-app-4mhz.bin` | `0x10000` | 884784 | 4 MHz 回退应用 |
+| `esp32c5-lcd-full-diag.bin` | `0x0` | 952416 | 诊断版合并镜像（115200 + UI 日志） |
+| `esp32c5-lcd-app-diag.bin` | `0x10000` | 886880 | 诊断版应用 |
+| `esp32c5-lcd-pinprobe.bin` | `0x10000` | 156960 | 引脚探针，只烧应用，见下 |
 | `esp32c5-lcd-bootloader.bin` | `0x2000` | 22160 | 二级引导 |
 | `esp32c5-lcd-partition-table.bin` | `0x8000` | 3072 | 分区表 |
 | `esp32c5-lcd-full-ili9341.bin` | `0x0` | 941872 | 早期 ILI9341 试验镜像，仅留档，勿用 |
