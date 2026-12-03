@@ -1,4 +1,8 @@
 /* ESP32-S3 burst SDR over native USB Serial/JTAG and UART0. */
+/* S3 的射频只有 2.4G 前端。实测表（docs/rx-controls.md）里 2750 MHz 还能收到、
+ * 2850 MHz 收不到，5180–5800 完全收不到；因此把上限收到 2800，超过直接按
+ * 非法频率拒绝，客户端也就不会再跑“假 5G”了。必须在 include rx_tuning.h 之前定义。 */
+#define RX_FREQ_TARGET_MAX 2800u
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -65,7 +69,7 @@ static void s3_tune(unsigned mhz) {
 }
 
 #define S3_FREQ_MIN RX_FREQ_MIN
-#define S3_FREQ_MAX RX_FREQ_MAX
+#define S3_FREQ_MAX RX_FREQ_TARGET_MAX
 static bool frequency_valid(unsigned mhz) {
     return mhz >= S3_FREQ_MIN && mhz <= S3_FREQ_MAX;
 }

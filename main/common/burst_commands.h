@@ -36,7 +36,7 @@ static bool burst_common_command(char *line) {
         reply(answer);
     } else if (!strcmp(line, "RANGE?")) {
         char answer[64];
-        snprintf(answer, sizeof(answer), "RANGE %u %u 1\n", RX_FREQ_MIN, RX_FREQ_MAX);
+        snprintf(answer, sizeof(answer), "RANGE %u %u 1\n", RX_FREQ_MIN, RX_FREQ_TARGET_MAX);
         reply(answer);
     } else if (sscanf(line, "FREQ %u %c", &n, &extra) == 1 && frequency_valid(n)) {
         frequency_mhz = n;

@@ -94,8 +94,11 @@ tracking; explicit PHY DC measurements still invalidate calibration.
 
 All burst targets advertise `TUNEEXT` and answer `RANGE?` with
 `RANGE 100 6000 1`: any whole MHz from 100 to 6000 is accepted as a tuning
-attempt (`main/common/rx_tuning.h`). Accepting a frequency does not mean the
-PLL locked; the table below shows where reception actually works.
+attempt (`main/common/rx_tuning.h`). The exception is the 2.4G-only ESP32-S3,
+which reports `RANGE 100 2800 1` and rejects `FREQ` above 2800 with
+`ERR command`, so a host cannot start a meaningless 5.8G sweep on it.
+Accepting a frequency does not mean the PLL locked; the table below shows
+where reception actually works.
 
 C3 and C6 capture at 80, 40 or 16 MS/s. Both divide the dump clock with control bits 15–16 like the S3,
 but the encoding differs: on the C3 bit 15 means 40 and bit 16 means 16 MS/s;
